@@ -68,10 +68,16 @@ jobs:
           if manifest.get('schemaVersion') != 1:
               raise SystemExit('unsupported manifest schema')
           platforms = manifest.get('platforms')
-          if not isinstance(platforms, dict) or not platforms:
-              raise SystemExit('manifest has no platforms')
+          required_platforms = {
+              'linux-x86-64', 'linux-arm64', 'openwrt-x86-64', 'openwrt-arm64',
+          }
+          if not isinstance(platforms, dict) or set(platforms) != required_platforms:
+              raise SystemExit('manifest must contain exactly the four public TapX platforms')
           for platform, item in platforms.items():
-              asset = root / item['asset']
+              expected_asset = f'tapx-{platform}.tar.gz'
+              if not isinstance(item, dict) or item.get('asset') != expected_asset:
+                  raise SystemExit(f'{platform} must use asset {expected_asset}')
+              asset = root / expected_asset
               if not asset.is_file():
                   raise SystemExit(f'missing {platform} asset: {asset}')
               digest = hashlib.sha256(asset.read_bytes()).hexdigest()
@@ -90,17 +96,48 @@ jobs:
           import pathlib
           import tarfile
 
-          for archive in pathlib.Path('release').glob('*.tar.gz'):
+          platforms = {'linux-x86-64', 'linux-arm64', 'openwrt-x86-64', 'openwrt-arm64'}
+          expected_archives = {f'tapx-{platform}.tar.gz' for platform in platforms}
+          archives = list(pathlib.Path('release').glob('*.tar.gz'))
+          if {archive.name for archive in archives} != expected_archives:
+              raise SystemExit('release must contain exactly the four public platform archives')
+          notices = {'LICENSE', 'COPYRIGHT', 'THIRD_PARTY_NOTICES.md',
+                     'GO_THIRD_PARTY_LICENSES.txt', 'WEB_THIRD_PARTY_LICENSES.txt'}
+          for archive in archives:
+              archive_root = archive.name.removesuffix('.tar.gz')
               with tarfile.open(archive, 'r:gz') as bundle:
                   regular_files = []
+                  seen = set()
                   for member in bundle.getmembers():
                       path = pathlib.PurePosixPath(member.name)
                       if path.is_absolute() or '..' in path.parts:
                           raise SystemExit(f'unsafe path in {archive}: {member.name}')
-                      if member.issym() or member.islnk():
-                          raise SystemExit(f'link entry in {archive}: {member.name}')
-                      if member.isfile():
-                          regular_files.append(path)
+                      if path in seen:
+                          raise SystemExit(f'duplicate entry in {archive}: {member.name}')
+                      seen.add(path)
+                      if member.isdir():
+                          if path != pathlib.PurePosixPath(archive_root):
+                              raise SystemExit(f'unexpected directory in {archive}: {member.name}')
+                          continue
+                      if not member.isfile():
+                          raise SystemExit(f'non-regular entry in {archive}: {member.name}')
+                      if len(path.parts) != 2 or path.parts[0] != archive_root:
+                          raise SystemExit(f'unexpected archive layout in {archive}: {member.name}')
+                      allowed = path.name in notices
+                      if archive.name.startswith('tapx-linux-'):
+                          allowed = allowed or path.name in {'tapx-core', 'tapx-panel', 'tapx', 'install.sh'}
+                      else:
+                          allowed = allowed or (path.name.startswith('tapx-') and path.suffix == '.apk')
+                          allowed = allowed or (path.name.startswith('tapx_') and path.suffix == '.ipk')
+                      if not allowed or member.size <= 0:
+                          raise SystemExit(f'unexpected or empty release file in {archive}: {member.name}')
+                      regular_files.append(path)
+                  present = {path.name for path in regular_files}
+                  required = notices.copy()
+                  if archive.name.startswith('tapx-linux-'):
+                      required.update({'tapx-core', 'tapx-panel', 'tapx', 'install.sh'})
+                  if required - present:
+                      raise SystemExit(f'{archive} is missing: {sorted(required - present)}')
                   if archive.name.startswith('tapx-openwrt-'):
                       apk_files = [path for path in regular_files if path.name.startswith('tapx-') and path.suffix == '.apk']
                       ipk_files = [path for path in regular_files if path.name.startswith('tapx_') and path.suffix == '.ipk']
